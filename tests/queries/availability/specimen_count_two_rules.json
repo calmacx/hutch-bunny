@@ -1,0 +1,36 @@
+{
+  "task_id": "job-specimen-count-two-rules",
+  "project": "project_id",
+  "owner": "user1",
+  "count_units": [
+    "Specimen"
+  ],
+  "cohort": {
+    "groups": [
+      {
+        "rules": [
+          {
+            "varname": "OMOP",
+            "varcat": "Specimen",
+            "type": "TEXT",
+            "oper": "=",
+            "value": "4046263"
+          },
+          {
+            "varname": "OMOP",
+            "varcat": "Specimen",
+            "type": "TEXT",
+            "oper": "=",
+            "value": "4001225"
+          }
+        ],
+        "rules_oper": "OR"
+      }
+    ],
+    "groups_oper": "OR"
+  },
+  "collection": "collection_id",
+  "protocol_version": "v2",
+  "char_salt": "salt",
+  "uuid": "unique_id"
+}

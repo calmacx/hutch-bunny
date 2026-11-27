@@ -2,6 +2,7 @@ from hutch_bunny.core.obfuscation import (
     apply_filters,
     low_number_suppression,
     rounding,
+    record_count_filters,
 )
 from copy import deepcopy
 import pytest
@@ -99,3 +100,21 @@ def test_apply_filters_preserves_original_filters():
 
     # Verify the original filters list remains completely unchanged
     assert original_filters == filters_before
+
+
+@pytest.mark.unit
+class TestRecordCountFilters:
+    def test_returns_zero_when_distinct_persons_are_below_the_threshold(self) -> None:
+        assert record_count_filters(rows=500, persons=9, threshold=10, nearest=10) == 0
+
+    def test_does_not_suppress_on_the_row_count(self) -> None:
+        assert record_count_filters(rows=3, persons=10, threshold=10, nearest=0) == 3
+
+    def test_rounds_the_row_count_when_persons_meet_the_threshold(self) -> None:
+        assert record_count_filters(rows=146, persons=12, threshold=10, nearest=10) == 150
+
+    def test_threshold_of_zero_disables_suppression(self) -> None:
+        assert record_count_filters(rows=7, persons=1, threshold=0, nearest=0) == 7
+
+    def test_rounding_to_zero_reports_zero(self) -> None:
+        assert record_count_filters(rows=4, persons=10, threshold=10, nearest=10) == 0

@@ -14,6 +14,7 @@ from sqlalchemy import (
     Select,
     text,
     union,
+    union_all,
 )
 from hutch_bunny.core.db import BaseDBClient
 from hutch_bunny.core.db.entities import (
@@ -135,6 +136,9 @@ class OMOPRuleQueryBuilder:
         self.include_location = include_location
         self.is_location_rule = varcat == Varcat.LOCATION
         self.is_death_rule = varcat == Varcat.DEATH
+        self.varcat = varcat
+        self.is_specimen_rule = varcat == Varcat.SPECIMEN
+        self.min_occurrences: int | None = None
 
         self.condition_query: Select[Tuple[int]] = select(ConditionOccurrence.person_id)
         self.drug_query: Select[Tuple[int]] = select(DrugExposure.person_id)
@@ -541,6 +545,39 @@ class OMOPRuleQueryBuilder:
 
         return self
 
+    def add_min_occurrences(self, min_occurrences: int) -> "OMOPRuleQueryBuilder":
+        self.min_occurrences = min_occurrences
+        return self
+
+    def build_record_rows(self) -> Select[tuple[int, int]]:
+        counted_tables: dict[
+            Varcat, tuple[Select[tuple[int]] | None, ColumnElement[int]]
+        ] = {
+            Varcat.CONDITION: (
+                self.condition_query,
+                ConditionOccurrence.condition_occurrence_id,
+            ),
+            Varcat.DRUG: (self.drug_query, DrugExposure.drug_exposure_id),
+            Varcat.MEASUREMENT: (self.measurement_query, Measurement.measurement_id),
+            Varcat.OBSERVATION: (self.observation_query, Observation.observation_id),
+            Varcat.PROCEDURE: (
+                self.procedure_query,
+                ProcedureOccurrence.procedure_occurrence_id,
+            ),
+            Varcat.SPECIMEN: (self.specimen_query, Specimen.specimen_id),
+        }
+
+        if self.varcat not in counted_tables:
+            raise ValueError(f"{self.varcat} records cannot be counted")
+
+        table_query, record_id = counted_tables[self.varcat]
+        if table_query is None:
+            return select(Person.person_id, Person.person_id.label("record_id")).where(
+                text("1=0")
+            )
+
+        return table_query.add_columns(record_id.label("record_id"))
+
     def build(self) -> CompoundSelect:
         """
         Combine all table queries into a single UNION query.
@@ -562,20 +599,33 @@ class OMOPRuleQueryBuilder:
             CompoundSelect query that unions results from all tables.
 
         Note:
-            The UNION operation automatically deduplicates person_ids that
-            appear in multiple tables.
+            Each person_id is returned once, via SELECT DISTINCT or GROUP BY.
+            A UNION of a single select does not deduplicate, so it cannot be
+            relied on for that.
         """
+        rows = union_all(*self._selected_queries()).subquery()
+        people = select(rows.c.person_id)
+
+        if self.min_occurrences is None:
+            return union(people.distinct())
+
+        return union(
+            people.group_by(rows.c.person_id).having(
+                func.count() >= self.min_occurrences
+            )
+        )
+
+    def _selected_queries(self) -> list[Select[tuple[int]]]:
+        no_matches = select(Person.person_id).where(text("1=0"))
+
         if self.is_location_rule:
-            if self.location_query is not None:
-                return union(self.location_query)
-            # OMOP_LOCATION_ENABLED is off - contribute no matches.
-            return union(select(Person.person_id).where(text("1=0")))
+            return [self.location_query if self.location_query is not None else no_matches]
 
         if self.is_death_rule:
-            if self.death_query is not None:
-                return union(self.death_query)
-            # OMOP_DEATH_ENABLED is off - contribute no matches.
-            return union(select(Person.person_id).where(text("1=0")))
+            return [self.death_query if self.death_query is not None else no_matches]
+
+        if self.is_specimen_rule:
+            return [self.specimen_query if self.specimen_query is not None else no_matches]
 
         queries: list[Select[Tuple[int]]] = [
             self.measurement_query,
@@ -587,7 +637,7 @@ class OMOPRuleQueryBuilder:
         if self.specimen_query is not None:
             queries.append(self.specimen_query)
 
-        return union(*queries)
+        return queries
 
 
 class PersonConstraintBuilder:

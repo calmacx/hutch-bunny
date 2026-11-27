@@ -1,12 +1,13 @@
 import pytest
-from datetime import datetime
+from datetime import date, datetime
 from dateutil.relativedelta import relativedelta
 from unittest.mock import Mock, patch
-from sqlalchemy import func, text, Column, Date, Table, MetaData
+from sqlalchemy import create_engine, func, text, Column, Date, Table, MetaData
 from sqlalchemy.sql import CompoundSelect
 from sqlalchemy.sql.elements import literal_column
 from sqlalchemy.dialects import postgresql
 
+from hutch_bunny.core.db.entities import Specimen
 from hutch_bunny.core.solvers.rule_query_builders import SQLDialectHandler, OMOPRuleQueryBuilder, PersonConstraintBuilder
 
 
@@ -828,3 +829,195 @@ class TestPersonQueryConstraintBuilder:
         # Check expected SQL fragments or exact match
         for part in expected_sql_parts:
             assert part in compiled_sql
+
+
+class TestSpecimenRules:
+    def compiled(self, builder: OMOPRuleQueryBuilder) -> str:
+        return str(
+            builder.build().compile(
+                dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+            )
+        )
+
+    def test_specimen_rule_targets_only_the_specimen_table(self) -> None:
+        builder = OMOPRuleQueryBuilder(
+            Mock(), varcat="Specimen", include_specimen=True
+        )
+
+        query_str = self.compiled(builder)
+
+        assert "specimen.person_id" in query_str
+        assert "measurement.person_id" not in query_str
+        assert "observation.person_id" not in query_str
+        assert "condition_occurrence.person_id" not in query_str
+        assert "drug_exposure.person_id" not in query_str
+        assert "procedure_occurrence.person_id" not in query_str
+
+    def test_specimen_rule_contributes_no_matches_when_feature_disabled(self) -> None:
+        builder = OMOPRuleQueryBuilder(Mock(), varcat="Specimen")
+
+        query_str = self.compiled(builder)
+
+        assert "specimen.person_id" not in query_str
+        assert "1=0" in query_str
+
+    def test_non_specimen_rule_still_unions_specimen_when_enabled(self) -> None:
+        builder = OMOPRuleQueryBuilder(
+            Mock(), varcat="Condition", include_specimen=True
+        )
+
+        query_str = self.compiled(builder)
+
+        assert "specimen.person_id" in query_str
+        assert "condition_occurrence.person_id" in query_str
+
+    def test_min_occurrences_groups_by_person_and_filters_on_row_count(self) -> None:
+        builder = OMOPRuleQueryBuilder(
+            Mock(), varcat="Specimen", include_specimen=True
+        )
+        builder.add_concept_constraint(4046263).add_min_occurrences(10)
+
+        query_str = self.compiled(builder)
+
+        assert "specimen.specimen_concept_id = 4046263" in query_str
+        assert "GROUP BY" in query_str
+        assert "HAVING count(*) >= 10" in query_str
+
+    def test_min_occurrences_applies_after_the_other_constraints(self) -> None:
+        builder = OMOPRuleQueryBuilder(
+            Mock(), varcat="Specimen", include_specimen=True
+        )
+        builder.add_min_occurrences(3).add_concept_constraint(4046263)
+
+        query_str = self.compiled(builder)
+
+        assert query_str.index("specimen_concept_id = 4046263") < query_str.index(
+            "GROUP BY"
+        )
+
+    def test_without_min_occurrences_there_is_no_grouping(self) -> None:
+        builder = OMOPRuleQueryBuilder(
+            Mock(), varcat="Specimen", include_specimen=True
+        )
+        builder.add_concept_constraint(4046263)
+
+        query_str = self.compiled(builder)
+
+        assert "GROUP BY" not in query_str
+        assert "HAVING" not in query_str
+
+    def test_min_occurrences_counts_rows_across_all_unioned_tables(self) -> None:
+        builder = OMOPRuleQueryBuilder(
+            Mock(), varcat="Condition", include_specimen=True
+        )
+        builder.add_concept_constraint(201826).add_min_occurrences(3)
+
+        query_str = self.compiled(builder)
+
+        assert "UNION ALL" in query_str
+        assert "condition_occurrence.person_id" in query_str
+        assert "measurement.person_id" in query_str
+        assert "GROUP BY" in query_str
+        assert "HAVING count(*) >= 3" in query_str
+
+    def test_without_min_occurrences_tables_are_deduplicated(self) -> None:
+        builder = OMOPRuleQueryBuilder(Mock(), varcat="Condition")
+        builder.add_concept_constraint(201826)
+
+        query_str = self.compiled(builder)
+
+        assert "SELECT DISTINCT" in query_str
+
+    def matching_people(self, builder: OMOPRuleQueryBuilder) -> list[int]:
+        engine = create_engine("sqlite://")
+        Specimen.__table__.create(engine)
+        specimen_rows = [(1, 4046263)] * 3 + [(2, 4046263), (3, 4000000)]
+        with engine.begin() as connection:
+            connection.execute(
+                Specimen.__table__.insert(),
+                [
+                    {
+                        "person_id": person_id,
+                        "specimen_concept_id": concept_id,
+                        "specimen_type_concept_id": 0,
+                        "specimen_date": date(2024, 1, 1),
+                    }
+                    for person_id, concept_id in specimen_rows
+                ],
+            )
+            return sorted(
+                row.person_id for row in connection.execute(builder.build())
+            )
+
+    def test_specimen_rule_returns_each_person_once(self) -> None:
+        builder = OMOPRuleQueryBuilder(
+            Mock(), varcat="Specimen", include_specimen=True
+        )
+        builder.add_concept_constraint(4046263)
+
+        assert self.matching_people(builder) == [1, 2]
+
+    def test_min_occurrences_returns_each_qualifying_person_once(self) -> None:
+        builder = OMOPRuleQueryBuilder(
+            Mock(), varcat="Specimen", include_specimen=True
+        )
+        builder.add_concept_constraint(4046263).add_min_occurrences(2)
+
+        assert self.matching_people(builder) == [1]
+
+
+class TestRecordRows:
+    def compiled(self, builder: OMOPRuleQueryBuilder) -> str:
+        return str(
+            builder.build_record_rows().compile(
+                dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+            )
+        )
+
+    def test_specimen_rows_come_only_from_the_specimen_table(self) -> None:
+        builder = OMOPRuleQueryBuilder(
+            Mock(), varcat="Specimen", include_specimen=True
+        )
+        builder.add_concept_constraint(4046263)
+
+        query_str = self.compiled(builder)
+
+        assert "specimen.person_id" in query_str
+        assert "specimen.specimen_concept_id = 4046263" in query_str
+        assert "measurement.person_id" not in query_str
+        assert "UNION" not in query_str
+
+    @pytest.mark.parametrize(
+        "varcat, table",
+        [
+            ("Condition", "condition_occurrence"),
+            ("Drug", "drug_exposure"),
+            ("Measurement", "measurement"),
+            ("Observation", "observation"),
+            ("Procedure", "procedure_occurrence"),
+        ],
+    )
+    def test_rows_come_only_from_the_counted_table(
+        self, varcat: str, table: str
+    ) -> None:
+        builder = OMOPRuleQueryBuilder(Mock(), varcat=varcat, include_specimen=True)
+        builder.add_concept_constraint(201826)
+
+        query_str = self.compiled(builder)
+
+        assert f"{table}.person_id" in query_str
+        assert query_str.count(".person_id") == 1
+        assert "UNION" not in query_str
+
+    def test_rows_ignore_min_occurrences(self) -> None:
+        builder = OMOPRuleQueryBuilder(
+            Mock(), varcat="Specimen", include_specimen=True
+        )
+        builder.add_min_occurrences(10)
+
+        assert "HAVING" not in self.compiled(builder)
+
+    def test_rows_of_a_disabled_specimen_rule_match_nothing(self) -> None:
+        builder = OMOPRuleQueryBuilder(Mock(), varcat="Specimen")
+
+        assert "1=0" in self.compiled(builder)

@@ -10,9 +10,9 @@ class QueryResult(BaseModel):
     Specifies the result of a query.
     """
 
-    count: int
+    count: int | dict[str, int]
     """
-    Result count of the query.
+    Result count of the query, or the count for each unit when several are requested.
     """
 
     datasetCount: int = Field(alias="datasetCount")
@@ -48,9 +48,9 @@ class RquestResult(BaseModel):
     Collection ID of the query. Supplied by the upstream API.
     """
 
-    count: int = 0
+    count: int | dict[str, int] = 0
     """
-    Result count of the query.
+    Result count of the query, or the count for each unit when several are requested.
     """
 
     datasets_count: int = Field(default=0, alias="datasetCount")

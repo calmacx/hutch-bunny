@@ -81,6 +81,8 @@ class Rule(BaseModel):
     A list of concept_ids, for example `[32020]`.
     """
 
+    min_occurrences: int | None = Field(default=None, ge=1)
+
     """
     Used to store parsed numeric values from range strings.
     """

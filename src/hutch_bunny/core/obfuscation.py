@@ -43,6 +43,14 @@ def rounding(value: int | float, nearest: int = 10) -> int | float:
     return nearest * round(value / nearest)
 
 
+def record_count_filters(
+    rows: int, persons: int, threshold: int, nearest: int
+) -> int:
+    if low_number_suppression(persons, threshold) == 0:
+        return 0
+    return int(rounding(rows, nearest))
+
+
 def apply_filters(value: int | float, filters: list) -> int:
     """Iterate over a list of filters and apply them to the supplied value.
 

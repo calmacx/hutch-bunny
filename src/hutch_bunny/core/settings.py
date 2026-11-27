@@ -2,6 +2,7 @@ from pydantic_settings import BaseSettings
 from pydantic import Field, field_validator, ValidationInfo
 from typing import Optional, Literal, Mapping, Sequence
 from hutch_bunny.core.logger import logger
+from hutch_bunny.core.omop import Varcat
 from dotenv import load_dotenv
 
 load_dotenv(dotenv_path=".env", override=False)
@@ -47,6 +48,10 @@ class Settings(BaseSettings):
     OMOP_SPECIMEN_ENABLED: bool = Field(
         description="Enable support for querying OMOP specimen table records",
         default=False,
+    )
+    OMOP_COUNTABLE_VARCATS: list[Varcat] = Field(
+        description="Tables whose records may be counted instead of persons",
+        default=[Varcat.SPECIMEN],
     )
     OMOP_LOCATION_ENABLED: bool = Field(
         description="Enable support for querying OMOP location table records",

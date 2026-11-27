@@ -178,3 +178,34 @@ def test_death_support_disabled_by_default() -> None:
 
         assert settings.OMOP_DEATH_ENABLED is False
 
+
+
+def countable_varcat_settings(**environment: str) -> Settings:
+    with patch.dict("os.environ", environment, clear=True):
+        return Settings(
+            DATASOURCE_DB_PASSWORD="db_secret",
+            DATASOURCE_DB_HOST="localhost",
+            DATASOURCE_DB_PORT=5432,
+            DATASOURCE_DB_SCHEMA="public",
+            DATASOURCE_DB_DATABASE="test_db",
+        )
+
+
+@pytest.mark.unit
+def test_only_specimen_records_are_countable_by_default() -> None:
+    assert countable_varcat_settings().OMOP_COUNTABLE_VARCATS == ["Specimen"]
+
+
+@pytest.mark.unit
+def test_countable_varcats_can_be_configured() -> None:
+    settings = countable_varcat_settings(
+        OMOP_COUNTABLE_VARCATS='["Specimen", "Condition"]'
+    )
+
+    assert settings.OMOP_COUNTABLE_VARCATS == ["Specimen", "Condition"]
+
+
+@pytest.mark.unit
+def test_countable_varcats_rejects_unknown_tables() -> None:
+    with pytest.raises(ValueError):
+        countable_varcat_settings(OMOP_COUNTABLE_VARCATS='["Nonsense"]')

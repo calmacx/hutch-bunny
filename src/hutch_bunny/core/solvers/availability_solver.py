@@ -3,6 +3,7 @@ from typing import TypedDict, Union, Literal
 from sqlalchemy import (
     CompoundSelect,
     func,
+    distinct,
     ColumnElement,
     select,
     Select,
@@ -14,7 +15,7 @@ from sqlalchemy import (
 from hutch_bunny.core.db import BaseDBClient
 from hutch_bunny.core.db.entities import (
     Concept,
-    Person
+    Person,
 )
 from tenacity import (
     retry,
@@ -25,7 +26,7 @@ from tenacity import (
 )
 from typing import Tuple 
 
-from hutch_bunny.core.obfuscation import apply_filters
+from hutch_bunny.core.obfuscation import apply_filters, record_count_filters
 from hutch_bunny.core.rquest_models.group import Group
 from hutch_bunny.core.rquest_models.availability import AvailabilityQuery
 from hutch_bunny.core.logger import logger
@@ -58,6 +59,20 @@ class AvailabilitySolver():
         self.db_client = db_client
         self.query = query
         self.person_constraint_builder = PersonConstraintBuilder(db_client)
+        self._check_record_counting_is_enabled()
+
+    def _check_record_counting_is_enabled(self) -> None:
+        for count_unit in self.query.count_units:
+            if count_unit not in settings.OMOP_COUNTABLE_VARCATS:
+                enabled = ", ".join(settings.OMOP_COUNTABLE_VARCATS) or "none"
+                raise ValueError(
+                    f"Counting {count_unit} records is not enabled "
+                    f"(OMOP_COUNTABLE_VARCATS: {enabled})"
+                )
+            if count_unit == Varcat.SPECIMEN and not settings.OMOP_SPECIMEN_ENABLED:
+                raise ValueError(
+                    "Counting Specimen records requires OMOP_SPECIMEN_ENABLED"
+                )
 
     @retry(
         stop=stop_after_attempt(3),
@@ -65,7 +80,9 @@ class AvailabilitySolver():
         before_sleep=before_sleep_log(logger, DEBUG),
         after=after_log(logger, DEBUG)
     )
-    def solve_query(self, results_modifiers: list[ResultModifier]) -> int:
+    def solve_query(
+        self, results_modifiers: list[ResultModifier]
+    ) -> int | dict[str, int]:
         """
         Solve the availability query by:
         1. Finding concepts and extracting modifiers
@@ -86,7 +103,7 @@ class AvailabilitySolver():
 
             final_query = self._construct_final_query(
                 group_queries,
-                rounding, 
+                rounding,
                 low_number
             )
 
@@ -96,7 +113,27 @@ class AvailabilitySolver():
             except Exception as e:
                 logger.error(str(e))
 
-        return apply_filters(count, results_modifiers)
+            person_count = apply_filters(count, results_modifiers)
+
+            if not self.query.count_units:
+                return person_count
+
+            counts = {"person": person_count}
+            for count_unit in self.query.count_units:
+                record_output = con.execute(
+                    self._construct_record_count_query(
+                        group_queries, self.query.counted_rules(count_unit)
+                    )
+                ).fetchone()
+                rows, persons = (
+                    (int(record_output[0]), int(record_output[1]))
+                    if record_output
+                    else (0, 0)
+                )
+                counts[count_unit.lower()] = record_count_filters(
+                    rows, persons, low_number, rounding
+                )
+            return counts
 
     def _find_concepts(self, groups: list[Group]) -> dict[str, str]:
         """Function that takes all the concept IDs in the cohort definition, looks them up in the OMOP database
@@ -177,6 +214,9 @@ class AvailabilitySolver():
 
     def _build_rule_query(self, rule: Rule) -> CompoundSelect:
         """Build query for a single non-Person rule."""
+        return self._configured_rule_builder(rule).build()
+
+    def _configured_rule_builder(self, rule: Rule) -> OMOPRuleQueryBuilder:
         builder = OMOPRuleQueryBuilder(
             self.db_client,
             include_specimen=settings.OMOP_SPECIMEN_ENABLED,
@@ -216,7 +256,10 @@ class AvailabilitySolver():
                 rule.center_lat, rule.center_lon, rule.geo_radius_meters
             )
 
-        return builder.build()
+        if rule.min_occurrences is not None:
+            builder.add_min_occurrences(rule.min_occurrences)
+
+        return builder
 
     def _construct_group_query(
         self,
@@ -303,6 +346,33 @@ class AvailabilitySolver():
 
         return group_query
 
+    def _construct_record_count_query(
+        self,
+        all_groups_queries: list[Select[tuple[int]] | CompoundSelect[tuple[int]]],
+        counted_rules: list[Rule],
+    ) -> Select[tuple[int, int]]:
+        group_selects = [
+            select(query.cte(name=f"final_group_{i}"))
+            for i, query in enumerate(all_groups_queries)
+        ]
+        combine = union if self.query.cohort.groups_operator == "OR" else intersect
+        cohort = combine(*group_selects).subquery()
+
+        record_rows = union(
+            *(
+                self._configured_rule_builder(rule).build_record_rows()
+                for rule in counted_rules
+            )
+        ).subquery()
+        cohort_rows = (
+            select(record_rows.c.person_id)
+            .where(record_rows.c.person_id.in_(select(cohort.c.person_id)))
+            .subquery()
+        )
+        return select(
+            func.count(), func.count(distinct(cohort_rows.c.person_id))
+        ).select_from(cohort_rows)
+
     def _construct_final_query(
         self,
         all_groups_queries: list[Union[Select[Tuple[int]], CompoundSelect]],
@@ -332,16 +402,19 @@ class AvailabilitySolver():
                 # Union all group CTEs by selecting from them
                 group_union_queries = [select(cte) for cte in group_ctes]
                 final_union = union(*group_union_queries)
+                cohort = final_union.subquery()
+                people_count = func.count(distinct(cohort.c.person_id))
 
                 if rounding > 0:
                     full_query_all_groups = select(
-                        func.round((func.count() / rounding), 0) * rounding
-                    ).select_from(final_union.subquery())
+                        func.round((people_count / rounding), 0) * rounding
+                    ).select_from(cohort)
                 else:
-                    full_query_all_groups = select(func.count()).select_from(final_union.subquery())
+                    full_query_all_groups = select(people_count).select_from(cohort)
             else:
                 # Fallback to empty query
-                full_query_all_groups = select(func.count()).where(literal(False))
+                people_count = func.count()
+                full_query_all_groups = select(people_count).where(literal(False))
         else:
             # For AND logic between groups, use INTERSECT with CTEs
             if all_groups_queries:
@@ -355,21 +428,24 @@ class AvailabilitySolver():
                 # Use INTERSECT for AND logic between groups
                 group_intersect_queries = [select(cte) for cte in group_ctes]
                 final_intersect = intersect(*group_intersect_queries)
+                cohort = final_intersect.subquery()
+                people_count = func.count(distinct(cohort.c.person_id))
 
                 if rounding > 0:
                     full_query_all_groups = select(
-                        func.round((func.count() / rounding), 0) * rounding
-                    ).select_from(final_intersect.subquery())
+                        func.round((people_count / rounding), 0) * rounding
+                    ).select_from(cohort)
                 else:
-                    full_query_all_groups = select(func.count()).select_from(final_intersect.subquery())
+                    full_query_all_groups = select(people_count).select_from(cohort)
 
             else:
                 # Fallback to empty query
-                full_query_all_groups = select(func.count()).where(literal(False))
+                people_count = func.count()
+                full_query_all_groups = select(people_count).where(literal(False))
 
         if low_number > 0:
             full_query_all_groups = full_query_all_groups.having(
-                func.count() >= low_number
+                people_count >= low_number
             )
 
         log_query(

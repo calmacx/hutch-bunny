@@ -1,0 +1,30 @@
+{
+  "task_id": "job-specimen-count-min-occurrences",
+  "project": "project_id",
+  "owner": "user1",
+  "count_units": [
+    "Specimen"
+  ],
+  "cohort": {
+    "groups": [
+      {
+        "rules": [
+          {
+            "varname": "OMOP",
+            "varcat": "Specimen",
+            "type": "TEXT",
+            "oper": "=",
+            "value": "4046263",
+            "min_occurrences": 10
+          }
+        ],
+        "rules_oper": "AND"
+      }
+    ],
+    "groups_oper": "OR"
+  },
+  "collection": "collection_id",
+  "protocol_version": "v2",
+  "char_salt": "salt",
+  "uuid": "unique_id"
+}
